@@ -1,0 +1,40 @@
+# Dependensi & hasil build frontend
+node_modules/
+build/
+dist/
+coverage/
+
+# Environment & rahasia
+.env
+.env.*
+!.env.example
+
+# Sistem & log
+.DS_Store
+Thumbs.db
+*.log
+
+# Build artifacts Rust / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Binary eksternal besar (tetap simpan struktur folder via .gitkeep)
+src-tauri/binaries/*.exe
+src-tauri/binaries/*.pdb
+!src-tauri/binaries/.gitkeep
+
+src-tauri/resources/llama/*.exe
+src-tauri/resources/llama/*.dll
+src-tauri/resources/llama/*.pdb
+!src-tauri/resources/llama/.gitkeep
+
+# Database lokal, model AI GGUF, dan file rekaman/audio
+*.db
+*.db-wal
+*.db-shm
+*.gguf
+*.part
+*.mkv
+*.mp4
+*.mp3
+*.wav
