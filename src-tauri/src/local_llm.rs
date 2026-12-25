@@ -497,27 +497,391 @@ async fn wait_for_llama_health(
     ))
 }
 
-fn parse_summary_json(raw_content: &str) -> Result<GroqSummaryResult, String> {
-    let trimmed = raw_content
+fn strip_json_fence(raw_content: &str) -> &str {
+    let trimmed = raw_content.trim();
+    let without_open = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```JSON"))
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed);
+    without_open
         .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
+        .strip_suffix("```")
+        .unwrap_or(without_open)
+        .trim()
+}
 
-    if let Ok(parsed) = serde_json::from_str::<GroqSummaryResult>(trimmed) {
-        return Ok(parsed);
+fn close_open_json_delimiters(input: &str) -> String {
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escape = false;
+
+    for ch in input.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_string {
+            match ch {
+                '\\' => escape = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => stack.push(ch),
+            '}' => {
+                if stack.last() == Some(&'{') {
+                    stack.pop();
+                }
+            }
+            ']' => {
+                if stack.last() == Some(&'[') {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
     }
 
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if start < end {
-            return serde_json::from_str::<GroqSummaryResult>(&trimmed[start..=end]).map_err(|e| {
-                format!("Gagal memparse JSON terstruktur dari AI Lokal (fallback): {e}")
+    let mut out = input.trim_end().to_string();
+    if in_string {
+        if escape && out.ends_with('\\') {
+            out.pop();
+        }
+        out.push('"');
+    }
+
+    // Buang koma/titik dua menggantung sebelum menutup kurung
+    loop {
+        let trimmed = out.trim_end();
+        if trimmed.len() != out.len() {
+            out.truncate(trimmed.len());
+        }
+        if out.ends_with(',') || out.ends_with(':') {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+
+    for opener in stack.into_iter().rev() {
+        match opener {
+            '{' => out.push('}'),
+            '[' => out.push(']'),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Memperbaiki JSON yang terpotong (EOF) dari model kecil dengan:
+/// 1) Mengambil substring mulai dari `{` pertama.
+/// 2) Memotong mundur ke objek/item lengkap terakhir sebelum koma/item yang terpotong.
+/// 3) Menutup otomatis tanda kutip, `]`, dan `}` yang masih terbuka berdasarkan stack karakter.
+fn repair_truncated_json(raw: &str) -> String {
+    let cleaned = strip_json_fence(raw);
+    let Some(start_idx) = cleaned.find('{') else {
+        return cleaned.to_string();
+    };
+    let slice = &cleaned[start_idx..];
+
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escape = false;
+    // Posisi byte aman tepat setelah objek lengkap `}` di dalam array (stack.len() == 2)
+    // atau setelah pasangan key-value lengkap di objek root (koma pada stack.len() == 1).
+    let mut last_complete_boundary: Option<usize> = None;
+
+    for (idx, ch) in slice.char_indices() {
+        let end_idx = idx + ch.len_utf8();
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_string {
+            match ch {
+                '\\' => escape = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => stack.push(ch),
+            '}' => {
+                if stack.last() == Some(&'{') {
+                    stack.pop();
+                    if stack.len() == 2 && stack.get(1) == Some(&'[') {
+                        last_complete_boundary = Some(end_idx);
+                    } else if stack.is_empty() {
+                        return slice[..end_idx].to_string();
+                    }
+                }
+            }
+            ']' => {
+                if stack.last() == Some(&'[') {
+                    stack.pop();
+                    if stack.len() == 1 {
+                        last_complete_boundary = Some(end_idx);
+                    }
+                }
+            }
+            ',' => {
+                if stack.len() == 1 {
+                    last_complete_boundary = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Jika sedang di dalam objek/array yang terpotong, potong mundur ke batas lengkap terakhir
+    if let Some(boundary) = last_complete_boundary {
+        let rolled_back = close_open_json_delimiters(&slice[..boundary]);
+        if serde_json::from_str::<Value>(&rolled_back).is_ok() {
+            return rolled_back;
+        }
+    }
+
+    close_open_json_delimiters(slice)
+}
+
+fn value_as_f64(val: Option<&Value>) -> f64 {
+    match val {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0).max(0.0),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if let Ok(num) = trimmed.parse::<f64>() {
+                return num.max(0.0);
+            }
+            // Dukung format HH:MM:SS atau MM:SS bila model mengisi timestamp string
+            let parts: Vec<&str> = trimmed.split(':').collect();
+            if parts.len() == 3 {
+                if let (Ok(h), Ok(m), Ok(sec)) = (
+                    parts[0].parse::<f64>(),
+                    parts[1].parse::<f64>(),
+                    parts[2].parse::<f64>(),
+                ) {
+                    return (h * 3600.0 + m * 60.0 + sec).max(0.0);
+                }
+            } else if parts.len() == 2 {
+                if let (Ok(m), Ok(sec)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                    return (m * 60.0 + sec).max(0.0);
+                }
+            }
+            0.0
+        }
+        _ => 0.0,
+    }
+}
+
+fn value_as_string(val: Option<&Value>, default_val: &str) -> String {
+    match val {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                default_val.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        _ => default_val.to_string(),
+    }
+}
+
+fn is_only_timestamp_or_junk(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Tolak teks yang hanya berisi angka/timestamp/tanda baca (mis. "[01:53]" atau "[01:49, 01:58]")
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ':' | ',' | '-' | '[' | ']' | ' ' | '\t' | '.' | ';'))
+    {
+        return true;
+    }
+    // Tolak teks tanpa kata yang bermakna (< 3 huruf)
+    trimmed.chars().filter(|c| c.is_alphabetic()).count() < 3
+}
+
+/// Membersihkan awalan `[HH:MM:SS] Pembicara:` agar model lokal kecil tidak menyalin
+/// tag timestamp ke dalam teks ringkasan maupun poin diskusi.
+fn strip_transcript_timestamps(transcript_text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in transcript_text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Buang awalan [HH:MM:SS] atau [MM:SS]
+        while let Some(rest) = line.strip_prefix('[') {
+            if let Some(close_idx) = rest.find(']') {
+                let inside = rest[..close_idx].trim();
+                let is_ts = !inside.is_empty()
+                    && inside
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == ':' || c == '.' || c == ',' || c == ' ');
+                if is_ts {
+                    line = rest[close_idx + 1..].trim_start();
+                    continue;
+                }
+            }
+            break;
+        }
+        // Buang label generik "Pembicara:" atau "Speaker:"
+        if let Some(after_speaker) = line
+            .strip_prefix("Pembicara:")
+            .or_else(|| line.strip_prefix("Speaker:"))
+            .or_else(|| line.strip_prefix("Pembicara :"))
+        {
+            line = after_speaker.trim();
+        }
+        if !line.is_empty() && !is_only_timestamp_or_junk(line) {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+fn value_to_summary_result(root: Value) -> Result<GroqSummaryResult, String> {
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "Respons AI Lokal bukan objek JSON.".to_string())?;
+
+    let detected_language = value_as_string(obj.get("detected_language"), "id");
+    let suggested_title = value_as_string(obj.get("suggested_title"), "");
+    let raw_summary = value_as_string(obj.get("executive_summary"), "");
+    let executive_summary = if is_only_timestamp_or_junk(&raw_summary) {
+        String::new()
+    } else {
+        raw_summary
+    };
+
+    let mut seen_kp: Vec<String> = Vec::new();
+    let mut key_points = Vec::new();
+    if let Some(arr) = obj.get("key_points").and_then(|v| v.as_array()) {
+        for item in arr {
+            if key_points.len() >= 4 {
+                break;
+            }
+            let Some(kp_obj) = item.as_object() else {
+                continue;
+            };
+            let raw_title = value_as_string(kp_obj.get("title"), "");
+            let raw_desc = value_as_string(kp_obj.get("description"), "");
+            let title = if is_only_timestamp_or_junk(&raw_title) {
+                String::new()
+            } else {
+                raw_title
+            };
+            let description = if is_only_timestamp_or_junk(&raw_desc) {
+                String::new()
+            } else {
+                raw_desc
+            };
+            // Buang key_point bila judul & isi kosong atau hanya berupa timestamp/angka
+            if description.is_empty() && title.is_empty() {
+                continue;
+            }
+            if description.is_empty() {
+                continue;
+            }
+            let dedup_key = format!("{}|{}", title.to_lowercase(), description.to_lowercase());
+            if seen_kp.contains(&dedup_key) {
+                continue;
+            }
+            seen_kp.push(dedup_key);
+            let start_sec = value_as_f64(kp_obj.get("start_sec"));
+            let timestamp_label = value_as_string(kp_obj.get("timestamp_label"), "");
+            key_points.push(crate::groq::GroqKeyPoint {
+                title: if title.is_empty() {
+                    "Poin Diskusi".to_string()
+                } else {
+                    title
+                },
+                description,
+                start_sec,
+                timestamp_label,
             });
         }
     }
 
-    Err("Respons AI Lokal tidak mengandung objek JSON yang valid.".to_string())
+    let mut seen_ai: Vec<String> = Vec::new();
+    let mut action_items = Vec::new();
+    if let Some(arr) = obj.get("action_items").and_then(|v| v.as_array()) {
+        for item in arr {
+            if action_items.len() >= 5 {
+                break;
+            }
+            let Some(ai_obj) = item.as_object() else {
+                continue;
+            };
+            let text = value_as_string(ai_obj.get("text"), "");
+            if is_only_timestamp_or_junk(&text) {
+                continue;
+            }
+            let dedup_key = text.to_lowercase();
+            if seen_ai.contains(&dedup_key) {
+                continue;
+            }
+            seen_ai.push(dedup_key);
+            let assignee = value_as_string(ai_obj.get("assignee"), "Belum ditugaskan");
+            let deadline = value_as_string(ai_obj.get("deadline"), "Menyesuaikan");
+            let start_sec = value_as_f64(ai_obj.get("start_sec"));
+            let timestamp_label = value_as_string(ai_obj.get("timestamp_label"), "");
+            action_items.push(crate::groq::GroqActionItem {
+                text,
+                assignee,
+                deadline,
+                start_sec,
+                timestamp_label,
+            });
+        }
+    }
+
+    Ok(GroqSummaryResult {
+        detected_language,
+        suggested_title,
+        executive_summary,
+        key_points,
+        action_items,
+    })
+}
+
+fn parse_summary_json(raw_content: &str) -> Result<GroqSummaryResult, String> {
+    let trimmed = strip_json_fence(raw_content);
+
+    // 1. Parse langsung ke serde_json::Value (toleran terhadap field opsional yang kurang lengkap)
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return value_to_summary_result(val);
+    }
+
+    // 2. Ekstrak blok `{ ... }` terluar jika ada teks pembungkus
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if start < end {
+            if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                return value_to_summary_result(val);
+            }
+        }
+    }
+
+    // 3. Perbaiki JSON yang terpotong (EOF) karena pengulangan/limit token model kecil
+    let repaired = repair_truncated_json(trimmed);
+    if let Ok(val) = serde_json::from_str::<Value>(&repaired) {
+        return value_to_summary_result(val);
+    }
+
+    // 4. Fallback terakhir: tutup langsung delimiter yang terbuka tanpa rollback
+    let slice = trimmed.find('{').map(|i| &trimmed[i..]).unwrap_or(trimmed);
+    let direct_closed = close_open_json_delimiters(slice);
+    serde_json::from_str::<Value>(&direct_closed)
+        .map_err(|e| format!("Gagal memparse JSON terstruktur dari AI Lokal (fallback): {e}"))
+        .and_then(value_to_summary_result)
 }
 
 pub async fn analyze_transcript_with_local_llm(
@@ -572,23 +936,39 @@ pub async fn analyze_transcript_with_local_llm(
         _ => "Gunakan bahasa dominan yang dipakai dalam transkrip rapat.",
     };
 
-    let system_prompt = "Anda adalah notulis rapat profesional yang teliti. \
-Analisis transkrip bertimestamp berikut dan hasilkan ringkasan eksekutif, poin diskusi utama (key_points), dan tindak lanjut (action_items) dalam format JSON sesuai skema. \
-Jangan pernah mengarang fakta, angka, nama pembicara, atau keputusan yang tidak tertulis di transkrip. \
-Untuk setiap key_point dan action_item, isi start_sec (dalam detik) dan timestamp_label (HH:MM:SS) yang merujuk langsung ke timestamp pada transkrip. \
-Jika penanggung jawab atau tenggat tidak disebutkan di transkrip, isi dengan 'Belum ditugaskan' atau 'Menyesuaikan'.";
+    // Bersihkan teks transkrip dari tag timestamp berulang agar model kecil tidak menyalin [00:12] ke isi ringkasan
+    let clean_dialogue = strip_transcript_timestamps(transcript_text);
+    let dialogue_for_prompt = if clean_dialogue.is_empty() {
+        transcript_text
+    } else {
+        &clean_dialogue
+    };
+
+    let system_prompt = "Anda adalah notulis rapat profesional yang ringkas dan teliti. \
+Analisis teks dialog rapat berikut dan kembalikan SATU objek JSON ringkas sesuai skema tanpa teks tambahan di luar JSON. \
+Aturan wajib:\n\
+- executive_summary: 1 paragraf ringkas (maksimal 3 kalimat) yang menjelaskan inti pembahasan rapat.\n\
+- key_points: maksimal 4 item singkat; title dan description WAJIB berupa kalimat pembahasan nyata, DILARANG berisi timestamp atau angka saja.\n\
+- action_items: maksimal 5 item konkret (kosongkan array [] jika tidak ada).\n\
+- Jangan mengarang fakta atau keputusan yang tidak ada di dialog.\n\
+- Jika penanggung jawab/tenggat tidak disebut, isi 'Belum ditugaskan' / 'Menyesuaikan'.\n\
+Contoh item key_points yang BENAR:\n\
+{\"title\": \"Jadwal Rilis Produk\", \"description\": \"Tim menyepakati uji coba internal dilakukan minggu depan sebelum peluncuran publik.\", \"start_sec\": 0, \"timestamp_label\": \"00:00:00\"}";
 
     let user_prompt = format!(
-        "Bahasa terdeteksi Whisper: {}.\n{}\n\nTRANSKRIP BERTIMESTAMP:\n{}",
+        "Bahasa terdeteksi Whisper: {}.\n{}\n\nTEKS DIALOG RAPAT:\n{}",
         detected_whisper_lang.unwrap_or("tidak diketahui"),
         lang_directive,
-        transcript_text
+        dialogue_for_prompt
     );
 
     let chat_url = format!("http://127.0.0.1:{active_port}/v1/chat/completions");
     let body = json!({
         "model": def.id,
+        "max_tokens": 1024,
         "temperature": 0.1,
+        "repeat_penalty": 1.25,
+        "frequency_penalty": 0.3,
         "response_format": build_meeting_recap_schema(),
         "messages": [
             { "role": "system", "content": system_prompt },
@@ -597,19 +977,196 @@ Jika penanggung jawab atau tenggat tidak disebutkan di transkrip, isi dengan 'Be
     });
 
     let result: Result<GroqSummaryResult, String> = async {
+        let json_attempt: Result<GroqSummaryResult, String> = async {
+            let resp = client
+                .post(&chat_url)
+                .timeout(Duration::from_secs(300))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("Gagal mengirim permintaan ke llama-server lokal: {e}"))?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err_body = resp.text().await.unwrap_or_default();
+                return Err(format!(
+                    "Analisis AI Lokal ({}) gagal (HTTP {status}): {err_body}",
+                    def.name
+                ));
+            }
+
+            let raw: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("Gagal membaca respons JSON dari llama-server: {e}"))?;
+
+            let content = raw
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    "Respons llama-server tidak berisi choices[0].message.content.".to_string()
+                })?;
+
+            parse_summary_json(content)
+        }
+        .await;
+
+        let mut summary = match json_attempt {
+            Ok(parsed) => parsed,
+            Err(_) => GroqSummaryResult {
+                detected_language: if language_pref.trim().eq_ignore_ascii_case("en") {
+                    "en".to_string()
+                } else {
+                    "id".to_string()
+                },
+                suggested_title: String::new(),
+                executive_summary: String::new(),
+                key_points: Vec::new(),
+                action_items: Vec::new(),
+            },
+        };
+
+        // Fallback plain-text (tanpa JSON schema) jika executive_summary kosong pada model kecil
+        if summary.executive_summary.trim().is_empty() {
+            let fallback_instruction = if language_pref.trim().eq_ignore_ascii_case("en") {
+                "Summarize the following meeting in 1 clear English paragraph (max 4 sentences):"
+            } else {
+                "Ringkas isi rapat berikut dalam 1 paragraf bahasa Indonesia yang jelas:"
+            };
+
+            let fallback_body = json!({
+                "model": def.id,
+                "max_tokens": 320,
+                "temperature": 0.2,
+                "repeat_penalty": 1.2,
+                "frequency_penalty": 0.25,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "Anda adalah notulis rapat. Tulis 1 paragraf ringkasan teks biasa yang jelas tanpa format JSON, tanpa markdown, dan tanpa timestamp."
+                    },
+                    {
+                        "role": "user",
+                        "content": format!("{fallback_instruction}\n\n{dialogue_for_prompt}")
+                    }
+                ]
+            });
+
+            if let Ok(resp) = client
+                .post(&chat_url)
+                .timeout(Duration::from_secs(180))
+                .json(&fallback_body)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(raw) = resp.json::<Value>().await {
+                        if let Some(plain_text) = raw
+                            .pointer("/choices/0/message/content")
+                            .and_then(|v| v.as_str())
+                        {
+                            let cleaned = plain_text.trim().trim_matches('"').trim();
+                            if !cleaned.is_empty() && !is_only_timestamp_or_junk(cleaned) {
+                                summary.executive_summary = cleaned.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if summary.executive_summary.trim().is_empty()
+            && summary.key_points.is_empty()
+            && summary.action_items.is_empty()
+        {
+            return Err(format!(
+                "AI Lokal ({}) gagal menghasilkan ringkasan yang valid maupun fallback teks biasa. Coba gunakan model yang lebih besar seperti Qwen2.5 1.5B atau 3B.",
+                def.name
+            ));
+        }
+
+        Ok(summary)
+    }
+    .await;
+
+    // Pastikan proses llama-server.exe segera dihentikan untuk membebaskan RAM
+    if let Some(mut child) = active_guard.0.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    result
+}
+
+pub async fn ask_question_with_local_llm(
+    app: &AppHandle,
+    model_id: &str,
+    messages: Vec<Value>,
+) -> Result<String, String> {
+    let def = find_model_def(model_id)?;
+    let model_path = model_file_path(def)?;
+    if !model_path.exists() {
+        return Err(format!(
+            "Model AI Lokal ({}) belum diunduh. Buka Pengaturan -> Lokal (Bawaan Aplikasi) lalu klik Unduh.",
+            def.name
+        ));
+    }
+
+    let server_path = resolve_llama_server_path(app)?;
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Gagal menginisialisasi HTTP client lokal: {e}"))?;
+
+    let port_auto = find_free_local_port()?;
+    let (mut active_guard, active_port) =
+        match spawn_llama_server(&server_path, &model_path, port_auto, "auto") {
+            Ok((mut guard, tail)) => {
+                match wait_for_llama_health(&client, &mut guard, &tail, port_auto).await {
+                    Ok(()) => (guard, port_auto),
+                    Err(_) => {
+                        drop(guard);
+                        let port_cpu = find_free_local_port()?;
+                        let (mut cpu_guard, cpu_tail) =
+                            spawn_llama_server(&server_path, &model_path, port_cpu, "0")?;
+                        wait_for_llama_health(&client, &mut cpu_guard, &cpu_tail, port_cpu).await?;
+                        (cpu_guard, port_cpu)
+                    }
+                }
+            }
+            Err(_) => {
+                let port_cpu = find_free_local_port()?;
+                let (mut cpu_guard, cpu_tail) =
+                    spawn_llama_server(&server_path, &model_path, port_cpu, "0")?;
+                wait_for_llama_health(&client, &mut cpu_guard, &cpu_tail, port_cpu).await?;
+                (cpu_guard, port_cpu)
+            }
+        };
+
+    let chat_url = format!("http://127.0.0.1:{active_port}/v1/chat/completions");
+    let body = json!({
+        "model": def.id,
+        "max_tokens": 768,
+        "temperature": 0.2,
+        "repeat_penalty": 1.2,
+        "frequency_penalty": 0.25,
+        "messages": messages
+    });
+
+    let result: Result<String, String> = async {
         let resp = client
             .post(&chat_url)
-            .timeout(Duration::from_secs(300))
+            .timeout(Duration::from_secs(180))
             .json(&body)
             .send()
             .await
-            .map_err(|e| format!("Gagal mengirim permintaan ke llama-server lokal: {e}"))?;
+            .map_err(|e| format!("Gagal mengirim pertanyaan ke llama-server lokal: {e}"))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
             return Err(format!(
-                "Analisis AI Lokal ({}) gagal (HTTP {status}): {err_body}",
+                "AI Lokal Q&A ({}) gagal (HTTP {status}): {err_body}",
                 def.name
             ));
         }
@@ -619,16 +1176,14 @@ Jika penanggung jawab atau tenggat tidak disebutkan di transkrip, isi dengan 'Be
             .await
             .map_err(|e| format!("Gagal membaca respons JSON dari llama-server: {e}"))?;
 
-        let content = raw
-            .pointer("/choices/0/message/content")
+        raw.pointer("/choices/0/message/content")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "Respons llama-server tidak berisi choices[0].message.content.".to_string())?;
-
-        parse_summary_json(content)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Respons AI Lokal kosong atau tidak valid.".to_string())
     }
     .await;
 
-    // Pastikan proses llama-server.exe segera dihentikan untuk membebaskan RAM
     if let Some(mut child) = active_guard.0.take() {
         let _ = child.kill();
         let _ = child.wait();

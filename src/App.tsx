@@ -458,7 +458,8 @@ export default function App() {
         settings.summaryLanguage,
         settings.groqModel ?? 'openai/gpt-oss-20b',
         activeProvider,
-        settings.localModelId ?? ''
+        settings.localModelId ?? '',
+        settings.localWhisperModelId ?? ''
       );
       setMeetings((prev) => {
         const exists = prev.some((m) => m.id === updated.id);
@@ -1101,6 +1102,8 @@ export default function App() {
                     meeting={selectedMeeting}
                     mediaUrl={mediaUrl}
                     groqModel={settings.groqModel}
+                    aiProvider={settings.aiProvider ?? 'groq'}
+                    localModelId={settings.localModelId}
                     videoRef={videoRef}
                     audioRef={audioRef}
                     currentTimeSec={currentTimeSec}
@@ -1130,6 +1133,7 @@ export default function App() {
                     currentTimeSec={currentTimeSec}
                     activeSegmentId={activeSegment?.id ?? null}
                     isReanalyzing={reanalyzingId === selectedMeeting.id}
+                    aiProvider={settings.aiProvider ?? 'groq'}
                     onTabChange={setActiveTab}
                     onSeek={handleSeek}
                     onToggleActionItem={handleToggleActionItem}

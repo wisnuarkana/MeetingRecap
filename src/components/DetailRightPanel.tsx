@@ -20,6 +20,7 @@ interface DetailRightPanelProps {
   currentTimeSec: number;
   activeSegmentId: string | null;
   isReanalyzing: boolean;
+  aiProvider?: 'groq' | 'local';
   onTabChange: (tab: DetailTab) => void;
   onSeek: (sec: number) => void;
   onToggleActionItem: (itemId: string) => void;
@@ -87,6 +88,7 @@ export function DetailRightPanel({
   currentTimeSec,
   activeSegmentId,
   isReanalyzing,
+  aiProvider = 'groq',
   onTabChange,
   onSeek,
   onToggleActionItem,
@@ -207,7 +209,9 @@ export function DetailRightPanel({
         {isReanalyzing ? (
           <div className="space-y-4">
             <div className="bg-blue-flow rounded-2xl px-4 py-3 text-[13px] font-medium text-white">
-              Groq sedang menganalisis ulang isi rapat dan menyusun ringkasan baru...
+              {aiProvider === 'local'
+                ? 'AI Lokal sedang menganalisis ulang...'
+                : 'Groq sedang menganalisis ulang isi rapat dan menyusun ringkasan baru...'}
             </div>
             <div className="animate-pulse space-y-3">
               <div className="h-4 w-1/3 rounded-full bg-[#ECECF2]" />
@@ -239,7 +243,7 @@ export function DetailRightPanel({
                 </p>
               ) : (
                 <p className="mt-2 text-[13px] text-[#7A7A86]">
-                  Ringkasan belum tersedia. Rekam rapat atau jalankan analisis Groq untuk membuatnya.
+                  Ringkasan belum tersedia. Rekam rapat atau jalankan Analisis Ulang untuk membuatnya.
                 </p>
               )}
             </section>

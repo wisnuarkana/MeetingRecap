@@ -6,7 +6,6 @@ import {
   Search,
   Settings,
   Trash2,
-  Video,
   X,
 } from 'lucide-react';
 import { Meeting, MeetingStatus } from '../types/meeting';
@@ -66,9 +65,11 @@ export function Sidebar({
             title="Kembali ke tampilan awal & konfigurasi"
             className="flex min-w-0 items-center gap-2.5 rounded-xl py-1 pr-2 text-left transition-colors hover:bg-[#F5F5F8]"
           >
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#2563EB] text-white shadow-sm shadow-[#2563EB]/30">
-              <Video className="h-4 w-4" />
-            </div>
+            <img
+              src="/meetingrecap.png"
+              alt="Logo MeetingRecap"
+              className="h-8 w-8 shrink-0 object-contain"
+            />
             <span className="truncate text-[16px] font-bold tracking-tight text-[#111114]">
               MeetingRecap
             </span>

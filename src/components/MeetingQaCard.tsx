@@ -5,6 +5,8 @@ import { askMeetingQuestion, QaMessage } from '../services/desktopBridge';
 interface MeetingQaCardProps {
   meetingId: string;
   groqModel?: string;
+  aiProvider?: 'groq' | 'local';
+  localModelId?: string;
   onSeek: (targetSec: number) => void;
 }
 
@@ -61,7 +63,14 @@ function AnswerWithTimestamps({
   return <p className="whitespace-pre-wrap text-[12.5px] leading-relaxed">{parts}</p>;
 }
 
-export function MeetingQaCard({ meetingId, groqModel, onSeek }: MeetingQaCardProps) {
+export function MeetingQaCard({
+  meetingId,
+  groqModel,
+  aiProvider = 'groq',
+  localModelId,
+  onSeek,
+}: MeetingQaCardProps) {
+  const isLocal = aiProvider === 'local';
   const [messages, setMessages] = useState<QaMessage[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -99,7 +108,9 @@ export function MeetingQaCard({ meetingId, groqModel, onSeek }: MeetingQaCardPro
         meetingId,
         question,
         historySnapshot,
-        groqModel
+        groqModel,
+        aiProvider,
+        localModelId
       );
       setMessages((prev) => [...prev, { role: 'assistant', content: answer }]);
     } catch (err) {
@@ -138,7 +149,9 @@ export function MeetingQaCard({ meetingId, groqModel, onSeek }: MeetingQaCardPro
               Tanya tentang Rapat Ini
             </h2>
             <p className="truncate text-[11px] text-[#6A6A76]">
-              Dijawab Groq berdasarkan transkrip &amp; ringkasan rapat aktif
+              {isLocal
+                ? 'Dijawab AI Lokal berdasarkan transkrip & ringkasan rapat aktif'
+                : 'Dijawab Groq berdasarkan transkrip & ringkasan rapat aktif'}
             </p>
           </div>
         </div>

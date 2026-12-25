@@ -22,6 +22,8 @@ interface VideoPlayerPaneProps {
   meeting: Meeting;
   mediaUrl: string | null;
   groqModel?: string;
+  aiProvider?: 'groq' | 'local';
+  localModelId?: string;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   audioRef: React.RefObject<HTMLAudioElement | null>;
   currentTimeSec: number;
@@ -43,6 +45,8 @@ export function VideoPlayerPane({
   meeting,
   mediaUrl,
   groqModel,
+  aiProvider,
+  localModelId,
   videoRef,
   audioRef,
   currentTimeSec,
@@ -345,6 +349,8 @@ export function VideoPlayerPane({
       <MeetingQaCard
         meetingId={meeting.id}
         groqModel={groqModel}
+        aiProvider={aiProvider}
+        localModelId={localModelId}
         onSeek={onSeek}
       />
 

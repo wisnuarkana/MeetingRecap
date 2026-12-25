@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "MeetingRecap",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.meetingrecap.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -34,12 +34,17 @@
     "active": true,
     "targets": "all",
     "externalBin": ["binaries/ffmpeg"],
-    "resources": ["resources/llama/*"],
+    "resources": ["resources/llama/*", "resources/whisper/*"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    }
   }
 }

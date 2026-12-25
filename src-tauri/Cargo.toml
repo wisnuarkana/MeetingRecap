@@ -1,6 +1,6 @@
 [package]
 name = "meetingrecap"
-version = "0.1.0"
+version = "0.1.1"
 description = "MeetingRecap Desktop — Rekap Rapat Otomatis"
 authors = ["MeetingRecap"]
 edition = "2021"

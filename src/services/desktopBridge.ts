@@ -157,22 +157,26 @@ export async function listenLocalModelDownloadProgress(
 }
 
 /**
- * Tanya langsung ke Groq berdasarkan transkrip, ringkasan, dan action items rapat aktif.
+ * Tanya ke Groq Cloud atau AI Lokal (llama-server) berdasarkan transkrip rapat aktif.
  */
 export async function askMeetingQuestion(
   meetingId: string,
   question: string,
   history: QaMessage[],
-  modelPref?: string
+  modelPref?: string,
+  aiProvider?: 'groq' | 'local',
+  localModelId?: string
 ): Promise<string> {
   if (!isTauriRuntime()) {
-    throw new Error('Fitur Tanya Jawab Groq hanya tersedia di aplikasi desktop Tauri.');
+    throw new Error('Fitur Tanya Jawab AI hanya tersedia di aplikasi desktop Tauri.');
   }
   return invoke<string>('ask_meeting_question', {
     meetingId,
     question,
     history,
     modelPref: modelPref ?? null,
+    aiProvider: aiProvider ?? null,
+    localModelId: localModelId ?? null,
   });
 }
 
@@ -181,6 +185,99 @@ export async function askMeetingQuestion(
  */
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export interface WhisperEngineStatus {
+  available: boolean;
+  path: string | null;
+}
+
+export interface LocalWhisperModelStatus {
+  id: string;
+  name: string;
+  tier: string;
+  tier_label: string;
+  size_label: string;
+  file_name: string;
+  downloaded: boolean;
+  file_size_bytes: number;
+  file_path: string;
+}
+
+export interface LocalWhisperDownloadProgress {
+  model_id: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+}
+
+/**
+ * Periksa ketersediaan engine bawaan `whisper-cli.exe`.
+ */
+export async function checkWhisperCli(): Promise<WhisperEngineStatus> {
+  if (!isTauriRuntime()) {
+    return { available: false, path: null };
+  }
+  return invoke<WhisperEngineStatus>('check_whisper_cli');
+}
+
+/**
+ * Ambil katalog model Whisper lokal beserta status unduhan di Documents/MeetingRecap/models/whisper/.
+ */
+export async function listLocalWhisperModels(): Promise<LocalWhisperModelStatus[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<LocalWhisperModelStatus[]>('list_local_whisper_models');
+}
+
+/**
+ * Unduh file model Whisper (.bin) secara streaming.
+ */
+export async function downloadLocalWhisperModel(modelId: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Pengunduhan model Whisper lokal hanya tersedia di aplikasi desktop Tauri.');
+  }
+  return invoke<string>('download_local_whisper_model', { modelId });
+}
+
+/**
+ * Hapus file model Whisper lokal untuk mengosongkan ruang disk.
+ */
+export async function deleteLocalWhisperModel(modelId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>('delete_local_whisper_model', { modelId });
+}
+
+/**
+ * Dengarkan event progress unduhan model Whisper `local-whisper-download-progress`.
+ */
+export async function listenLocalWhisperDownloadProgress(
+  handler: (event: LocalWhisperDownloadProgress) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<LocalWhisperDownloadProgress>('local-whisper-download-progress', (ev) => {
+    handler(ev.payload);
+  });
+}
+
+/**
+ * Hapus Groq API key dari Windows Credential Manager (atau sessionStorage fallback).
+ */
+export async function deleteApiKey(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>('delete_api_key');
+    return;
+  }
+  try {
+    window.sessionStorage.removeItem(BROWSER_API_KEY_STORAGE);
+  } catch {
+    // Abaikan error storage
+  }
 }
 
 /**
@@ -398,7 +495,7 @@ export async function importLocalMedia(
 }
 
 /**
- * Jalankan transkripsi Whisper + analisis ringkasan Groq / AI Lokal (llama-server) + cleanup + SQLite.
+ * Jalankan transkripsi (Groq Whisper / Whisper lokal) + analisis ringkasan (Groq / AI Lokal) + cleanup + SQLite.
  */
 export async function processMeetingWithGroq(
   meetingId: string,
@@ -406,10 +503,11 @@ export async function processMeetingWithGroq(
   languagePref: string,
   modelPref?: string,
   aiProvider?: 'groq' | 'local',
-  localModelId?: string
+  localModelId?: string,
+  whisperModelId?: string
 ): Promise<Meeting> {
   if (!isTauriRuntime()) {
-    throw new Error('Pemrosesan Groq Rust hanya tersedia di aplikasi desktop Tauri.');
+    throw new Error('Pemrosesan AI Rust hanya tersedia di aplikasi desktop Tauri.');
   }
   return invoke<Meeting>('process_meeting_with_groq', {
     meetingId,
@@ -418,6 +516,7 @@ export async function processMeetingWithGroq(
     modelPref: modelPref ?? null,
     aiProvider: aiProvider ?? null,
     localModelId: localModelId ?? null,
+    whisperModelId: whisperModelId ?? null,
   });
 }
 

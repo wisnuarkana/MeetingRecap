@@ -270,9 +270,9 @@ export function TutorialModal({ open, onClose, onOpenSettings }: TutorialModalPr
                 </div>
 
                 <div className="rounded-2xl border border-[#BAE6FD] bg-[#E0F2FE]/55 p-3">
-                  <p className="text-[12.5px] font-bold text-[#0B2459]">Lokal (Bawaan Aplikasi)</p>
+                  <p className="text-[12.5px] font-bold text-[#0B2459]">Lokal (100% Offline)</p>
                   <p className="mt-1 text-[11.5px] leading-relaxed text-[#0C4A6E]">
-                    Menyatu langsung tanpa perlu instal Ollama. RAM PC dideteksi otomatis (4 GB / 8 GB / 16 GB / 32 GB+) — cukup klik <strong>Unduh</strong> model <span className="font-semibold">.gguf</span> yang sesuai.
+                    Transkripsi Whisper Lokal + ringkasan <span className="font-semibold">llama.cpp</span> menyatu tanpa Ollama dan <strong>tanpa Groq API Key</strong>. Cukup klik <strong>Unduh</strong> model yang sesuai RAM PC.
                   </p>
                 </div>
               </div>

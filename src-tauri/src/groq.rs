@@ -53,12 +53,12 @@ struct WhisperVerboseResponse {
 }
 
 #[derive(Debug, Clone)]
-struct MergedTranscriptLine {
-    start_sec: f64,
-    end_sec: f64,
-    timestamp_label: String,
-    speaker: String,
-    content: String,
+pub(crate) struct MergedTranscriptLine {
+    pub(crate) start_sec: f64,
+    pub(crate) end_sec: f64,
+    pub(crate) timestamp_label: String,
+    pub(crate) speaker: String,
+    pub(crate) content: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,7 +104,7 @@ fn emit_stage(app: &AppHandle, meeting_id: &str, stage: &str, step: u8, message:
     );
 }
 
-fn format_hhmmss(seconds: f64) -> String {
+pub(crate) fn format_hhmmss(seconds: f64) -> String {
     let safe = if seconds.is_finite() && seconds > 0.0 {
         seconds.floor() as u64
     } else {
@@ -437,20 +437,39 @@ pub async fn process_meeting_with_groq(
     model_pref: Option<String>,
     ai_provider: Option<String>,
     local_model_id: Option<String>,
+    whisper_model_id: Option<String>,
 ) -> Result<MeetingRecord, String> {
     let use_local = ai_provider
         .as_deref()
         .map(|s| s.trim().eq_ignore_ascii_case("local"))
         .unwrap_or(false);
     let resolved_local_model = local_model_id.unwrap_or_default().trim().to_string();
+    let resolved_whisper_model = whisper_model_id.unwrap_or_default().trim().to_string();
 
-    let api_key = credentials::get_api_key()?
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| {
-            "API_KEY_MISSING: Groq API Key (gsk_...) belum disimpan. Silakan buka menu Pengaturan untuk menyimpan API Key ke Windows Credential Manager (tetap diperlukan untuk transkripsi Whisper)."
-                .to_string()
-        })?;
+    // Mode AI Lokal 100% offline — jangan membaca atau mewajibkan Groq API Key
+    let api_key = if use_local {
+        if resolved_whisper_model.is_empty() {
+            return Err(
+                "Model Transkripsi Whisper Lokal belum dipilih. Buka Pengaturan -> Lokal (Bawaan Aplikasi) lalu unduh dan pilih model Whisper."
+                    .to_string(),
+            );
+        }
+        if resolved_local_model.is_empty() {
+            return Err(
+                "Model AI Lokal (Qwen GGUF) belum dipilih. Buka Pengaturan -> Lokal (Bawaan Aplikasi) lalu unduh dan pilih model."
+                    .to_string(),
+            );
+        }
+        String::new()
+    } else {
+        credentials::get_api_key()?
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                "API_KEY_MISSING: Groq API Key (gsk_...) belum disimpan. Silakan buka menu Pengaturan untuk menyimpan API Key ke Windows Credential Manager, atau beralih ke Mode Lokal (100% Offline)."
+                    .to_string()
+            })?
+    };
 
     // Tentukan file audio aktif; bila temp_audio.mp3 sudah dihapus, ekstrak ulang dari video.mp4
     let existing_video_path: Option<String> = {
@@ -500,100 +519,126 @@ pub async fn process_meeting_with_groq(
         .build()
         .map_err(|e| format!("Gagal menginisialisasi HTTP client: {e}"))?;
 
-    // Pecah otomatis bila ukuran > 24 MB (chunk per 25 menit)
-    let (chunks, is_split) = recorder::prepare_audio_chunks(&app, &resolved_audio_path)
-        .await
-        .inspect_err(|err| emit_stage(&app, &meeting_id, "error", 1, err))?;
+    // Pecah chunk hanya untuk batas 25 MB Groq Cloud API
+    let (chunks, is_split) = if use_local {
+        (vec![resolved_audio_path.clone()], false)
+    } else {
+        recorder::prepare_audio_chunks(&app, &resolved_audio_path)
+            .await
+            .inspect_err(|err| emit_stage(&app, &meeting_id, "error", 1, err))?
+    };
 
     let llm_model = resolve_llm_model(model_pref.as_deref());
 
     // Step 1 & Step 2 dalam blok agar cleanup file sementara selalu dieksekusi setelahnya
     let pipeline_result: Result<(Vec<MergedTranscriptLine>, GroqSummaryResult), String> = async {
-        let total_chunks = chunks.len();
-        let mut merged: Vec<MergedTranscriptLine> = Vec::new();
-        let mut offset_sec: f64 = 0.0;
-        let mut detected_whisper_lang: Option<String> = None;
-
-        for (idx, chunk_path) in chunks.iter().enumerate() {
-            let msg = if total_chunks > 1 {
-                format!(
-                    "Mentranskripsi audio bagian {}/{} dengan {WHISPER_MODEL}...",
-                    idx + 1,
-                    total_chunks
+        let (merged, detected_whisper_lang): (Vec<MergedTranscriptLine>, Option<String>) =
+            if use_local {
+                emit_stage(
+                    &app,
+                    &meeting_id,
+                    "transcribing",
+                    1,
+                    &format!(
+                        "Mentranskripsi audio secara offline dengan Whisper lokal ({resolved_whisper_model})..."
+                    ),
+                );
+                let lines = crate::local_whisper::transcribe_audio_locally(
+                    &app,
+                    &resolved_audio_path,
+                    &resolved_whisper_model,
+                    &language_pref,
                 )
+                .await?;
+                (lines, None)
             } else {
-                format!("Mentranskripsi audio dengan Groq {WHISPER_MODEL}...")
-            };
-            emit_stage(&app, &meeting_id, "transcribing", 1, &msg);
+                let total_chunks = chunks.len();
+                let mut cloud_merged: Vec<MergedTranscriptLine> = Vec::new();
+                let mut offset_sec: f64 = 0.0;
+                let mut cloud_lang: Option<String> = None;
 
-            let resp = transcribe_chunk_with_groq(
-                &app,
-                &meeting_id,
-                &client,
-                &api_key,
-                chunk_path,
-                &language_pref,
-                idx,
-                total_chunks,
-            )
-            .await?;
-
-            if detected_whisper_lang.is_none() {
-                detected_whisper_lang = resp.language.clone();
-            }
-
-            let mut max_end_in_chunk: f64 = 0.0;
-            if resp.segments.is_empty() && !resp.text.trim().is_empty() {
-                let start = offset_sec.max(0.0);
-                let dur = resp
-                    .duration
-                    .unwrap_or(recorder::AUDIO_CHUNK_SECONDS as f64)
-                    .max(1.0);
-                merged.push(MergedTranscriptLine {
-                    start_sec: start,
-                    end_sec: start + dur,
-                    timestamp_label: format_hhmmss(start),
-                    speaker: "Pembicara".to_string(),
-                    content: resp.text.trim().to_string(),
-                });
-                max_end_in_chunk = dur;
-            } else {
-                for seg in resp.segments {
-                    let content = seg.text.trim().to_string();
-                    if content.is_empty() {
-                        continue;
-                    }
-                    let start = (offset_sec + seg.start).max(0.0);
-                    let end = (offset_sec + seg.end).max(start);
-                    if seg.end > max_end_in_chunk {
-                        max_end_in_chunk = seg.end;
-                    }
-                    merged.push(MergedTranscriptLine {
-                        start_sec: start,
-                        end_sec: end,
-                        timestamp_label: format_hhmmss(start),
-                        speaker: "Pembicara".to_string(),
-                        content,
-                    });
-                }
-            }
-
-            let chunk_step_dur = resp
-                .duration
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .unwrap_or_else(|| {
-                    if max_end_in_chunk > 0.0 {
-                        max_end_in_chunk
+                for (idx, chunk_path) in chunks.iter().enumerate() {
+                    let msg = if total_chunks > 1 {
+                        format!(
+                            "Mentranskripsi audio bagian {}/{} dengan {WHISPER_MODEL}...",
+                            idx + 1,
+                            total_chunks
+                        )
                     } else {
-                        recorder::AUDIO_CHUNK_SECONDS as f64
-                    }
-                });
-            offset_sec += chunk_step_dur;
-        }
+                        format!("Mentranskripsi audio dengan Groq {WHISPER_MODEL}...")
+                    };
+                    emit_stage(&app, &meeting_id, "transcribing", 1, &msg);
 
-        if merged.is_empty() {
-            return Err("Groq Whisper tidak menemukan ucapan pada file audio ini.".to_string());
-        }
+                    let resp = transcribe_chunk_with_groq(
+                        &app,
+                        &meeting_id,
+                        &client,
+                        &api_key,
+                        chunk_path,
+                        &language_pref,
+                        idx,
+                        total_chunks,
+                    )
+                    .await?;
+
+                    if cloud_lang.is_none() {
+                        cloud_lang = resp.language.clone();
+                    }
+
+                    let mut max_end_in_chunk: f64 = 0.0;
+                    if resp.segments.is_empty() && !resp.text.trim().is_empty() {
+                        let start = offset_sec.max(0.0);
+                        let dur = resp
+                            .duration
+                            .unwrap_or(recorder::AUDIO_CHUNK_SECONDS as f64)
+                            .max(1.0);
+                        cloud_merged.push(MergedTranscriptLine {
+                            start_sec: start,
+                            end_sec: start + dur,
+                            timestamp_label: format_hhmmss(start),
+                            speaker: "Pembicara".to_string(),
+                            content: resp.text.trim().to_string(),
+                        });
+                        max_end_in_chunk = dur;
+                    } else {
+                        for seg in resp.segments {
+                            let content = seg.text.trim().to_string();
+                            if content.is_empty() {
+                                continue;
+                            }
+                            let start = (offset_sec + seg.start).max(0.0);
+                            let end = (offset_sec + seg.end).max(start);
+                            if seg.end > max_end_in_chunk {
+                                max_end_in_chunk = seg.end;
+                            }
+                            cloud_merged.push(MergedTranscriptLine {
+                                start_sec: start,
+                                end_sec: end,
+                                timestamp_label: format_hhmmss(start),
+                                speaker: "Pembicara".to_string(),
+                                content,
+                            });
+                        }
+                    }
+
+                    let chunk_step_dur = resp
+                        .duration
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                        .unwrap_or_else(|| {
+                            if max_end_in_chunk > 0.0 {
+                                max_end_in_chunk
+                            } else {
+                                recorder::AUDIO_CHUNK_SECONDS as f64
+                            }
+                        });
+                    offset_sec += chunk_step_dur;
+                }
+
+                if cloud_merged.is_empty() {
+                    return Err("Groq Whisper tidak menemukan ucapan pada file audio ini.".to_string());
+                }
+                (cloud_merged, cloud_lang)
+            };
 
         let transcript_text = merged
             .iter()
@@ -602,19 +647,13 @@ pub async fn process_meeting_with_groq(
             .join("\n");
 
         let summary = if use_local {
-            if resolved_local_model.is_empty() {
-                return Err(
-                    "Model AI Lokal belum dipilih. Buka Pengaturan -> Lokal (Bawaan Aplikasi) lalu unduh dan pilih model."
-                        .to_string(),
-                );
-            }
             emit_stage(
                 &app,
                 &meeting_id,
                 "analyzing",
                 2,
                 &format!(
-                    "Menyusun ringkasan, poin utama, dan action items secara lokal dengan {resolved_local_model}..."
+                    "Menyusun ringkasan, poin utama, dan action items secara offline dengan {resolved_local_model}..."
                 ),
             );
             crate::local_llm::analyze_transcript_with_local_llm(
@@ -828,24 +867,44 @@ fn truncate_utf8_chars(text: &str, max_chars: usize) -> (String, bool) {
 
 #[tauri::command]
 pub async fn ask_meeting_question(
+    app: AppHandle,
     state: State<'_, DbState>,
     meeting_id: String,
     question: String,
     history: Vec<QaMessage>,
     model_pref: Option<String>,
+    ai_provider: Option<String>,
+    local_model_id: Option<String>,
 ) -> Result<String, String> {
     let clean_question = question.trim();
     if clean_question.is_empty() {
         return Err("Pertanyaan tidak boleh kosong.".to_string());
     }
 
-    let api_key = credentials::get_api_key()?
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| {
-            "Groq API Key (gsk_...) belum disimpan. Silakan buka menu Pengaturan untuk menyimpan API Key ke Windows Credential Manager."
-                .to_string()
-        })?;
+    let use_local = ai_provider
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("local"))
+        .unwrap_or(false);
+    let resolved_local_model = local_model_id.unwrap_or_default().trim().to_string();
+
+    // Mode AI Lokal tidak membaca maupun memerlukan Groq API Key
+    let api_key = if use_local {
+        if resolved_local_model.is_empty() {
+            return Err(
+                "Model AI Lokal belum dipilih. Buka Pengaturan -> Lokal (Bawaan Aplikasi) lalu unduh dan pilih model."
+                    .to_string(),
+            );
+        }
+        String::new()
+    } else {
+        credentials::get_api_key()?
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                "Groq API Key (gsk_...) belum disimpan. Silakan buka menu Pengaturan untuk menyimpan API Key ke Windows Credential Manager, atau beralih ke Mode Lokal (100% Offline)."
+                    .to_string()
+            })?
+    };
 
     let meeting = {
         let conn = state
@@ -945,6 +1004,15 @@ TRANSKRIP BERTIMESTAMP:\n{}{}",
         "role": "user",
         "content": clean_question
     }));
+
+    if use_local {
+        return crate::local_llm::ask_question_with_local_llm(
+            &app,
+            &resolved_local_model,
+            messages,
+        )
+        .await;
+    }
 
     let llm_model = resolve_llm_model(model_pref.as_deref());
     let client = Client::builder()

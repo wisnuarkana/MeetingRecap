@@ -35,3 +35,13 @@ pub fn get_api_key() -> Result<Option<String>, String> {
         Err(e) => Err(format!("Gagal membaca Groq API key dari Windows Credential Manager: {e}")),
     }
 }
+
+#[tauri::command]
+pub fn delete_api_key() -> Result<(), String> {
+    let entry = credential_entry()?;
+
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("Gagal menghapus Groq API key dari Windows Credential Manager: {e}")),
+    }
+}

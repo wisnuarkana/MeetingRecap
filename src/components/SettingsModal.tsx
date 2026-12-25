@@ -12,6 +12,7 @@ import {
   HardDrive,
   KeyRound,
   Loader2,
+  Mic,
   ShieldCheck,
   Trash2,
   X,
@@ -26,18 +27,27 @@ import {
 } from '../types/meeting';
 import {
   checkLlamaServer,
+  checkWhisperCli,
+  deleteApiKey,
   deleteLocalModel,
+  deleteLocalWhisperModel,
   DeviceSpecs,
   downloadLocalModel,
+  downloadLocalWhisperModel,
   getApiKey,
   getDeviceSpecs,
   isTauriRuntime,
   listLocalModels,
+  listLocalWhisperModels,
   listenLocalModelDownloadProgress,
+  listenLocalWhisperDownloadProgress,
   LlamaEngineStatus,
   LocalModelDownloadProgress,
   LocalModelStatus,
+  LocalWhisperDownloadProgress,
+  LocalWhisperModelStatus,
   saveApiKey,
+  WhisperEngineStatus,
 } from '../services/desktopBridge';
 
 interface DropdownOption<T extends string> {
@@ -237,12 +247,20 @@ export function SettingsModal({
   const [initialApiKey, setInitialApiKey] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
   const [loadingKey, setLoadingKey] = useState(false);
+  const [deletingKey, setDeletingKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [apiKeyError, setApiKeyError] = useState<string | null>(null);
+  const [apiKeyNotice, setApiKeyNotice] = useState<string | null>(null);
 
-  // Local AI (llama-server + GGUF) state
+  // Local AI (whisper-cli + llama-server) state
   const [deviceSpecs, setDeviceSpecs] = useState<DeviceSpecs | null>(null);
   const [engineStatus, setEngineStatus] = useState<LlamaEngineStatus | null>(null);
+  const [whisperEngineStatus, setWhisperEngineStatus] = useState<WhisperEngineStatus | null>(null);
+  const [whisperModels, setWhisperModels] = useState<LocalWhisperModelStatus[]>([]);
+  const [downloadingWhisperId, setDownloadingWhisperId] = useState<string | null>(null);
+  const [whisperDownloadProgress, setWhisperDownloadProgress] =
+    useState<LocalWhisperDownloadProgress | null>(null);
+  const [deletingWhisperId, setDeletingWhisperId] = useState<string | null>(null);
   const [localModels, setLocalModels] = useState<LocalModelStatus[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
@@ -252,6 +270,26 @@ export function SettingsModal({
 
   const inTauri = isTauriRuntime();
   const activeProvider: AiProvider = draft.aiProvider ?? 'groq';
+
+  const refreshLocalWhisperModels = async () => {
+    if (!inTauri) return;
+    try {
+      const list = await listLocalWhisperModels();
+      setWhisperModels(list);
+      setDraft((prev) => {
+        const current = (prev.localWhisperModelId ?? '').trim();
+        if (current && list.some((m) => m.id === current && m.downloaded)) {
+          return prev;
+        }
+        const firstDownloaded = list.find((m) => m.downloaded);
+        return firstDownloaded ? { ...prev, localWhisperModelId: firstDownloaded.id } : prev;
+      });
+    } catch (err) {
+      setModelError(
+        err instanceof Error ? err.message : 'Gagal membaca daftar model Whisper lokal.'
+      );
+    }
+  };
 
   const refreshLocalModels = async () => {
     if (!inTauri) return;
@@ -282,6 +320,7 @@ export function SettingsModal({
     setDraft(settings);
     setShowApiKey(false);
     setApiKeyError(null);
+    setApiKeyNotice(null);
     setModelError(null);
     setLoadingKey(true);
 
@@ -314,6 +353,14 @@ export function SettingsModal({
         .catch(() => {
           if (!cancelled) setEngineStatus({ available: false, path: null });
         });
+      checkWhisperCli()
+        .then((status) => {
+          if (!cancelled) setWhisperEngineStatus(status);
+        })
+        .catch(() => {
+          if (!cancelled) setWhisperEngineStatus({ available: false, path: null });
+        });
+      void refreshLocalWhisperModels();
       void refreshLocalModels();
     }
 
@@ -330,9 +377,23 @@ export function SettingsModal({
       }
     });
 
+    let unlistenWhisperDl: (() => void) | undefined;
+    listenLocalWhisperDownloadProgress((ev) => {
+      if (!cancelled) {
+        setWhisperDownloadProgress(ev);
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenWhisperDl = fn;
+      }
+    });
+
     return () => {
       cancelled = true;
       if (unlistenDl) unlistenDl();
+      if (unlistenWhisperDl) unlistenWhisperDl();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, settings]);
@@ -344,6 +405,73 @@ export function SettingsModal({
   );
 
   if (!open) return null;
+
+  const handleDownloadWhisperModel = async (modelId: string) => {
+    if (downloadingWhisperId) return;
+    setDownloadingWhisperId(modelId);
+    setModelError(null);
+    setWhisperDownloadProgress({
+      model_id: modelId,
+      downloaded_bytes: 0,
+      total_bytes: 0,
+      percent: 0,
+    });
+    try {
+      await downloadLocalWhisperModel(modelId);
+      setWhisperDownloadProgress((prev) =>
+        prev && prev.model_id === modelId ? { ...prev, percent: 100 } : prev
+      );
+      await refreshLocalWhisperModels();
+      setDraft((prev) => ({ ...prev, localWhisperModelId: modelId }));
+    } catch (err) {
+      setModelError(
+        err instanceof Error ? err.message : `Gagal mengunduh model Whisper ${modelId}.`
+      );
+    } finally {
+      setDownloadingWhisperId(null);
+    }
+  };
+
+  const handleDeleteWhisperModel = async (modelId: string) => {
+    if (deletingWhisperId || downloadingWhisperId === modelId) return;
+    setDeletingWhisperId(modelId);
+    setModelError(null);
+    try {
+      await deleteLocalWhisperModel(modelId);
+      const updated = await listLocalWhisperModels();
+      setWhisperModels(updated);
+      setDraft((prev) => {
+        if (prev.localWhisperModelId !== modelId) return prev;
+        const fallback = updated.find((m) => m.downloaded)?.id ?? '';
+        return { ...prev, localWhisperModelId: fallback };
+      });
+    } catch (err) {
+      setModelError(
+        err instanceof Error ? err.message : `Gagal menghapus model Whisper ${modelId}.`
+      );
+    } finally {
+      setDeletingWhisperId(null);
+    }
+  };
+
+  const handleDeleteApiKey = async () => {
+    if (deletingKey || saving) return;
+    setDeletingKey(true);
+    setApiKeyError(null);
+    setApiKeyNotice(null);
+    try {
+      await deleteApiKey();
+      setApiKeyDraft('');
+      setInitialApiKey('');
+      setApiKeyNotice('Groq API Key berhasil dihapus dari Windows Credential Manager.');
+    } catch (err) {
+      setApiKeyError(
+        err instanceof Error ? err.message : 'Gagal menghapus Groq API Key.'
+      );
+    } finally {
+      setDeletingKey(false);
+    }
+  };
 
   const handleDownloadModel = async (modelId: string) => {
     if (downloadingModelId) return;
@@ -524,27 +652,49 @@ export function SettingsModal({
                         : 'Mendeteksi spesifikasi RAM perangkat...'}
                     </span>
                   </div>
-                  {inTauri && engineStatus && (
-                    <span
-                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
-                        engineStatus.available
-                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                          : 'border-rose-200 bg-rose-50 text-rose-700'
-                      }`}
-                    >
-                      {engineStatus.available ? (
-                        <>
-                          <CheckCircle2 className="h-3 w-3" />
-                          <span>llama-server siap</span>
-                        </>
-                      ) : (
-                        <span>llama-server tidak ditemukan</span>
+                  {inTauri && (engineStatus || whisperEngineStatus) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {whisperEngineStatus && (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                            whisperEngineStatus.available
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                              : 'border-rose-200 bg-rose-50 text-rose-700'
+                          }`}
+                        >
+                          {whisperEngineStatus.available ? (
+                            <>
+                              <CheckCircle2 className="h-3 w-3" />
+                              <span>whisper-cli siap</span>
+                            </>
+                          ) : (
+                            <span>whisper-cli hilang</span>
+                          )}
+                        </span>
                       )}
-                    </span>
+                      {engineStatus && (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                            engineStatus.available
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                              : 'border-rose-200 bg-rose-50 text-rose-700'
+                          }`}
+                        >
+                          {engineStatus.available ? (
+                            <>
+                              <CheckCircle2 className="h-3 w-3" />
+                              <span>llama-server siap</span>
+                            </>
+                          ) : (
+                            <span>llama-server hilang</span>
+                          )}
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
-                <p className="mt-1 text-[11px] leading-relaxed">
-                  Groq API Key tetap digunakan untuk tahap transkripsi suara (Whisper) agar tetap cepat di semua perangkat. Model GGUF disimpan di <span className="font-semibold text-[#0B2459]">Documents\MeetingRecap\models\</span>.
+                <p className="mt-1.5 text-[11px] font-semibold leading-relaxed text-[#0B2459]">
+                  100% Offline &amp; Lokal — tidak memerlukan Groq API Key maupun koneksi internet saat memproses rapat.
                 </p>
               </div>
 
@@ -556,16 +706,173 @@ export function SettingsModal({
 
               {!inTauri ? (
                 <p className="rounded-xl border border-[#DCE4F0] bg-white px-3 py-3 text-center text-[11.5px] text-[#52525E]">
-                  Manajemen unduhan model GGUF bawaan hanya tersedia di aplikasi desktop Tauri.
+                  Manajemen unduhan model Whisper &amp; GGUF lokal hanya tersedia di aplikasi desktop Tauri.
                 </p>
-              ) : loadingModels && localModels.length === 0 ? (
-                <div className="flex items-center justify-center gap-2 py-4 text-[12px] text-[#52525E]">
-                  <Loader2 className="h-4 w-4 animate-spin text-[#2563EB]" />
-                  <span>Memuat katalog model lokal...</span>
-                </div>
               ) : (
-                <div className="space-y-2.5">
-                  {TIER_META.map((tier) => {
+                <div className="space-y-4">
+                  {/* Bagian 1: Model Transkripsi Suara (Whisper Lokal) */}
+                  <div className="rounded-2xl border border-[#E2E8F0] bg-white p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[#111114]">
+                        <Mic className="h-3.5 w-3.5 text-[#2563EB]" />
+                        <span>Model Transkripsi Suara (Whisper Lokal)</span>
+                      </span>
+                      <span className="text-[10.5px] font-medium text-[#6A6A76]">
+                        Multibahasa (ID / EN)
+                      </span>
+                    </div>
+
+                    <div className="mt-2 space-y-1.5">
+                      {whisperModels.map((wm) => {
+                        const isSelected = (draft.localWhisperModelId ?? '') === wm.id;
+                        const isDownloading = downloadingWhisperId === wm.id;
+                        const isDeleting = deletingWhisperId === wm.id;
+                        const dlPct =
+                          isDownloading && whisperDownloadProgress?.model_id === wm.id
+                            ? whisperDownloadProgress.percent
+                            : 0;
+                        const dlBytes =
+                          isDownloading && whisperDownloadProgress?.model_id === wm.id
+                            ? whisperDownloadProgress.downloaded_bytes
+                            : 0;
+                        const dlTotal =
+                          isDownloading && whisperDownloadProgress?.model_id === wm.id
+                            ? whisperDownloadProgress.total_bytes
+                            : 0;
+
+                        return (
+                          <div
+                            key={wm.id}
+                            className={`rounded-xl border px-3 py-2 transition-colors ${
+                              isSelected && wm.downloaded
+                                ? 'border-[#2563EB]/60 bg-[#EFF6FF]/65'
+                                : 'border-[#ECECF2] bg-[#F8FAFD]'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2">
+                                {wm.downloaded && (
+                                  <input
+                                    type="radio"
+                                    name="local-whisper-select"
+                                    checked={isSelected}
+                                    onChange={() =>
+                                      setDraft((prev) => ({
+                                        ...prev,
+                                        localWhisperModelId: wm.id,
+                                      }))
+                                    }
+                                    aria-label={`Pilih ${wm.name}`}
+                                    className="h-3.5 w-3.5 shrink-0 accent-[#2563EB]"
+                                  />
+                                )}
+                                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                  <span className="truncate text-[12px] font-bold text-[#111114]">
+                                    {wm.name}
+                                  </span>
+                                  <span className="shrink-0 rounded-full bg-[#F1F5F9] px-1.5 py-0.5 text-[9.5px] font-semibold text-[#475569]">
+                                    {wm.tier_label}
+                                  </span>
+                                  <span className="shrink-0 rounded-full bg-[#EFF6FF] px-1.5 py-0.5 text-[10px] font-medium text-[#1D4ED8] tabular-nums">
+                                    {wm.downloaded && wm.file_size_bytes > 0
+                                      ? formatMb(wm.file_size_bytes)
+                                      : wm.size_label}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {wm.downloaded ? (
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                                    <Check className="h-3 w-3" />
+                                    Siap Dipakai
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDraft((prev) => ({
+                                        ...prev,
+                                        localWhisperModelId: wm.id,
+                                      }))
+                                    }
+                                    className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                                      isSelected
+                                        ? 'bg-[#2563EB] text-white'
+                                        : 'border border-[#DCE4F0] bg-white text-[#111114] hover:border-[#2563EB] hover:text-[#2563EB]'
+                                    }`}
+                                  >
+                                    {isSelected ? 'Aktif' : 'Pilih'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeleting || Boolean(downloadingWhisperId)}
+                                    onClick={() => void handleDeleteWhisperModel(wm.id)}
+                                    title={`Hapus file ${wm.name}`}
+                                    aria-label={`Hapus ${wm.name}`}
+                                    className="inline-flex h-6 items-center gap-1 rounded-full border border-[#E2E2EA] bg-white px-2 text-[10.5px] font-medium text-[#6A6A76] transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
+                                  >
+                                    {isDeleting ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="h-3 w-3" />
+                                    )}
+                                    <span>Hapus</span>
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(downloadingWhisperId)}
+                                  onClick={() => void handleDownloadWhisperModel(wm.id)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#2563EB] px-3 py-1 text-[10.5px] font-semibold text-white transition-colors hover:bg-[#1D4ED8] disabled:cursor-not-allowed disabled:opacity-55"
+                                >
+                                  {isDownloading ? (
+                                    <>
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                      <span className="tabular-nums">{dlPct}%</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Download className="h-3 w-3" />
+                                      <span>Unduh</span>
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+
+                            {isDownloading && (
+                              <div className="mt-2">
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E2E8F0]">
+                                  <div
+                                    className="bg-blue-flow h-full rounded-full transition-[width] duration-200"
+                                    style={{ width: `${Math.max(3, dlPct)}%` }}
+                                  />
+                                </div>
+                                <p className="mt-1 text-[10.5px] text-[#52525E] tabular-nums">
+                                  Mengunduh... {dlPct}% ({formatMb(dlBytes)}
+                                  {dlTotal > 0 ? ` / ${formatMb(dlTotal)}` : ''})
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Bagian 2: Model Ringkasan (Qwen GGUF) */}
+                  <div className="space-y-2.5">
+                    <p className="px-0.5 text-[12px] font-bold text-[#111114]">
+                      Model Ringkasan &amp; Tanya Jawab (Qwen GGUF)
+                    </p>
+                    {loadingModels && localModels.length === 0 ? (
+                      <div className="flex items-center justify-center gap-2 py-4 text-[12px] text-[#52525E]">
+                        <Loader2 className="h-4 w-4 animate-spin text-[#2563EB]" />
+                        <span>Memuat katalog model lokal...</span>
+                      </div>
+                    ) : (
+                      TIER_META.map((tier) => {
                     const tierModels = localModels.filter((m) => m.tier === tier.id);
                     if (tierModels.length === 0) return null;
                     const isRecommended = deviceSpecs?.recommended_tier === tier.id;
@@ -640,7 +947,7 @@ export function SettingsModal({
                                       />
                                     )}
                                     <div className="min-w-0">
-                                      <div className="flex items-center gap-2">
+                                      <div className="flex flex-wrap items-center gap-1.5">
                                         <span className="truncate text-[12px] font-bold text-[#111114]">
                                           {m.name}
                                         </span>
@@ -649,7 +956,27 @@ export function SettingsModal({
                                             ? formatMb(m.file_size_bytes)
                                             : m.size_label}
                                         </span>
+                                        {m.id === 'qwen2.5-3b' && (
+                                          <span className="shrink-0 rounded-full border border-[#BAE6FD] bg-[#E0F2FE] px-1.5 py-0.5 text-[9.5px] font-bold text-[#0C4A6E]">
+                                            Pilihan Utama
+                                          </span>
+                                        )}
+                                        {m.id === 'qwen2.5-1.5b' && (
+                                          <span className="shrink-0 rounded-full border border-[#BAE6FD] bg-[#E0F2FE] px-1.5 py-0.5 text-[9.5px] font-bold text-[#0C4A6E]">
+                                            Disarankan (4 GB)
+                                          </span>
+                                        )}
+                                        {m.id === 'qwen2.5-0.5b' && (
+                                          <span className="shrink-0 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-bold text-amber-800">
+                                            Cadangan Ultra Ringan
+                                          </span>
+                                        )}
                                       </div>
+                                      {m.id === 'qwen2.5-0.5b' && (
+                                        <p className="mt-0.5 text-[10.5px] text-amber-800">
+                                          Hanya untuk RAM sangat terbatas; akurasi ringkasan dasar.
+                                        </p>
+                                      )}
                                     </div>
                                   </div>
 
@@ -733,7 +1060,9 @@ export function SettingsModal({
                         </div>
                       </div>
                     );
-                  })}
+                  })
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -806,65 +1135,83 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* Groq API Key (selalu dipakai untuk Whisper) */}
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="setting-apikey" className="block text-[12.5px] font-bold text-[#111114]">
-                Groq API Key (<span className="text-[11.5px] font-semibold text-[#52525E]">gsk_...</span>)
-              </label>
-              <span className="rounded-full border border-[#BAE6FD] bg-[#E0F2FE] px-2 py-0.5 text-[10.5px] font-bold text-[#0C4A6E]">
-                {inTauri ? 'Credential Manager' : 'Session Browser'}
-              </span>
-            </div>
-            <div className="relative mt-1.5">
-              <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#7A7A86]" />
-              <input
-                id="setting-apikey"
-                type={showApiKey ? 'text' : 'password'}
-                disabled={loadingKey || saving}
-                value={apiKeyDraft}
-                onChange={(e) => setApiKeyDraft(e.target.value)}
-                placeholder={loadingKey ? 'Memuat API key...' : 'gsk_...'}
-                autoComplete="off"
-                className="h-9.5 w-full rounded-xl border border-[#E7E7EE] bg-[#F6F6F9] pr-9 pl-9 text-[12.5px] text-[#111114] outline-none transition-colors focus:border-[#2563EB] focus:bg-white disabled:opacity-60"
-              />
-              <button
-                type="button"
-                onClick={() => setShowApiKey((v) => !v)}
-                aria-label={showApiKey ? 'Sembunyikan API key' : 'Tampilkan API key'}
-                className="absolute top-1/2 right-2 -translate-y-1/2 rounded-full p-1 text-[#7A7A86] transition-colors hover:bg-[#E7E7EE] hover:text-[#111114]"
-              >
-                {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-              </button>
-            </div>
-            {apiKeyError ? (
-              <p className="mt-1 text-[11px] font-medium text-rose-700">{apiKeyError}</p>
-            ) : (
-              <p className="mt-1 text-[11px] text-[#6A6A76]">
-                {inTauri
-                  ? 'Disimpan terenkripsi di Windows Credential Manager (service: MeetingRecap) untuk transkripsi Whisper & mode Cloud Groq.'
-                  : 'Saat dijalankan di browser dev, kunci disimpan sementara di sessionStorage. Di desktop Tauri tersimpan aman di Windows Credential Manager.'}
-              </p>
-            )}
-          </div>
-
-          {/* Model Analisis Groq (hanya saat mode Cloud Groq) */}
+          {/* Pengaturan Khusus Mode Cloud (Groq) */}
           {activeProvider === 'groq' && (
-            <div>
-              <label htmlFor="setting-groq-model" className="mb-1.5 block text-[12.5px] font-bold text-[#111114]">
-                Model Analisis Ringkasan Groq
-              </label>
-              <SettingsSelect
-                id="setting-groq-model"
-                label="Model Analisis Ringkasan Groq"
-                value={draft.groqModel ?? 'openai/gpt-oss-20b'}
-                options={GROQ_MODEL_OPTIONS}
-                onChange={(val) => setDraft({ ...draft, groqModel: val })}
-              />
-              <p className="mt-1 text-[11px] text-[#6A6A76]">
-                Transkripsi audio selalu menggunakan <span className="font-semibold text-[#111114]">whisper-large-v3-turbo</span>.
-              </p>
-            </div>
+            <>
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="setting-apikey" className="block text-[12.5px] font-bold text-[#111114]">
+                    Groq API Key (<span className="text-[11.5px] font-semibold text-[#52525E]">gsk_...</span>)
+                  </label>
+                  <span className="rounded-full border border-[#BAE6FD] bg-[#E0F2FE] px-2 py-0.5 text-[10.5px] font-bold text-[#0C4A6E]">
+                    {inTauri ? 'Credential Manager' : 'Session Browser'}
+                  </span>
+                </div>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <div className="relative min-w-0 flex-1">
+                    <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#7A7A86]" />
+                    <input
+                      id="setting-apikey"
+                      type={showApiKey ? 'text' : 'password'}
+                      disabled={loadingKey || saving || deletingKey}
+                      value={apiKeyDraft}
+                      onChange={(e) => setApiKeyDraft(e.target.value)}
+                      placeholder={loadingKey ? 'Memuat API key...' : 'gsk_...'}
+                      autoComplete="off"
+                      className="h-9.5 w-full rounded-xl border border-[#E7E7EE] bg-[#F6F6F9] pr-9 pl-9 text-[12.5px] text-[#111114] outline-none transition-colors focus:border-[#2563EB] focus:bg-white disabled:opacity-60"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowApiKey((v) => !v)}
+                      aria-label={showApiKey ? 'Sembunyikan API key' : 'Tampilkan API key'}
+                      className="absolute top-1/2 right-2 -translate-y-1/2 rounded-full p-1 text-[#7A7A86] transition-colors hover:bg-[#E7E7EE] hover:text-[#111114]"
+                    >
+                      {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loadingKey || saving || deletingKey || (!apiKeyDraft && !initialApiKey)}
+                    onClick={() => void handleDeleteApiKey()}
+                    className="inline-flex h-9.5 shrink-0 items-center gap-1.5 rounded-full border border-[#E2E2EA] bg-white px-3 text-[12px] font-semibold text-[#52525E] transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {deletingKey ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                    <span>Hapus Key</span>
+                  </button>
+                </div>
+                {apiKeyError ? (
+                  <p className="mt-1 text-[11px] font-medium text-rose-700">{apiKeyError}</p>
+                ) : apiKeyNotice ? (
+                  <p className="mt-1 text-[11px] font-medium text-emerald-700">{apiKeyNotice}</p>
+                ) : (
+                  <p className="mt-1 text-[11px] text-[#6A6A76]">
+                    {inTauri
+                      ? 'Disimpan terenkripsi di Windows Credential Manager (service: MeetingRecap), tidak ditulis ke localStorage.'
+                      : 'Saat dijalankan di browser dev, kunci disimpan sementara di sessionStorage. Di desktop Tauri tersimpan aman di Windows Credential Manager.'}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label htmlFor="setting-groq-model" className="mb-1.5 block text-[12.5px] font-bold text-[#111114]">
+                  Model Analisis Ringkasan Groq
+                </label>
+                <SettingsSelect
+                  id="setting-groq-model"
+                  label="Model Analisis Ringkasan Groq"
+                  value={draft.groqModel ?? 'openai/gpt-oss-20b'}
+                  options={GROQ_MODEL_OPTIONS}
+                  onChange={(val) => setDraft({ ...draft, groqModel: val })}
+                />
+                <p className="mt-1 text-[11px] text-[#6A6A76]">
+                  Transkripsi audio selalu menggunakan <span className="font-semibold text-[#111114]">whisper-large-v3-turbo</span>.
+                </p>
+              </div>
+            </>
           )}
 
           {/* Konfigurasi Folder Lokal */}

@@ -295,9 +295,11 @@ export function WelcomeScreen({ settings, onComplete }: WelcomeScreenProps) {
       {/* Header jendela bergaya bento bersih */}
       <header className="relative z-10 flex h-14 shrink-0 items-center justify-between border-b border-[#E7E7EE]/80 bg-white/85 px-6 backdrop-blur-lg lg:px-10">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#2563EB] text-white shadow-sm shadow-[#2563EB]/30">
-            <Video className="h-4 w-4" />
-          </div>
+          <img
+            src="/meetingrecap.png"
+            alt="Logo MeetingRecap"
+            className="h-8 w-8 shrink-0 object-contain"
+          />
           <span className="text-[16px] font-bold tracking-tight text-[#111114] whitespace-nowrap">
             MeetingRecap
           </span>

@@ -2,6 +2,7 @@ mod credentials;
 mod db;
 mod groq;
 mod local_llm;
+mod local_whisper;
 mod recorder;
 
 use db::DbState;
@@ -20,6 +21,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             credentials::save_api_key,
             credentials::get_api_key,
+            credentials::delete_api_key,
             db::list_meetings,
             db::get_meeting_detail,
             db::save_meeting,
@@ -36,6 +38,10 @@ pub fn run() {
             local_llm::list_local_models,
             local_llm::download_local_model,
             local_llm::delete_local_model,
+            local_whisper::check_whisper_cli,
+            local_whisper::list_local_whisper_models,
+            local_whisper::download_local_whisper_model,
+            local_whisper::delete_local_whisper_model,
         ])
         .run(tauri::generate_context!())
         .expect("Gagal menjalankan aplikasi desktop MeetingRecap");

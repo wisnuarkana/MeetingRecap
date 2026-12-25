@@ -90,6 +90,7 @@ export interface AppSettings {
   groqModel?: GroqModel;
   aiProvider?: AiProvider;
   localModelId?: string;
+  localWhisperModelId?: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -103,4 +104,5 @@ export const DEFAULT_SETTINGS: AppSettings = {
   groqModel: 'openai/gpt-oss-20b',
   aiProvider: 'groq',
   localModelId: '',
+  localWhisperModelId: '',
 };

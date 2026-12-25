@@ -28,6 +28,11 @@ src-tauri/resources/llama/*.dll
 src-tauri/resources/llama/*.pdb
 !src-tauri/resources/llama/.gitkeep
 
+src-tauri/resources/whisper/*.exe
+src-tauri/resources/whisper/*.dll
+src-tauri/resources/whisper/*.pdb
+!src-tauri/resources/whisper/.gitkeep
+
 # Database lokal, model AI GGUF, dan file rekaman/audio
 *.db
 *.db-wal
