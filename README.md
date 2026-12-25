@@ -1,3 +1,23 @@
+<div align="center">
+  <img src="meetingrecap.png" alt="MeetingRecap Logo" width="88" />
+  <h1>MeetingRecap</h1>
+  <p>Aplikasi desktop Windows ringan untuk merekam rapat Zoom secara lokal dan menghasilkan ringkasan, action items, serta transkrip bertimestamp secara otomatis.</p>
+
+  <p>
+    <a href="https://github.com/wisnuarkana/MeetingRecap/releases/latest">
+      <img src="https://img.shields.io/github/v/release/wisnuarkana/MeetingRecap?style=flat-square&color=2563EB&label=Download" alt="Latest Release" />
+    </a>
+    <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square" alt="Windows x64" />
+    <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square" alt="Tauri v2" />
+    <img src="https://img.shields.io/badge/AI-Groq%20%7C%20100%25%20Offline-10B981?style=flat-square" alt="AI Modes" />
+    <img src="https://img.shields.io/github/license/wisnuarkana/MeetingRecap?style=flat-square" alt="MIT License" />
+  </p>
+
+  <p>
+    <a href="https://github.com/wisnuarkana/MeetingRecap/releases/latest"><strong>Unduh Installer Windows (.exe)</strong></a>
+  </p>
+</div>
+
 # MeetingRecap
 
 Aplikasi desktop Windows ringan untuk merekam rapat Zoom secara lokal dan menghasilkan ringkasan eksekutif, poin diskusi utama, *action items*, serta transkrip bertimestamp yang tersinkronisasi dua arah dengan pemutar video.
