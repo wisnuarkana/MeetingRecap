@@ -18,6 +18,12 @@
   </p>
 </div>
 
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/f354c69c-6e53-463f-b184-a70255e8aee4" alt="Layar Awal MeetingRecap" width="48%" />
+  &nbsp;
+  <img src="https://github.com/user-attachments/assets/eff0ed81-e26c-4e55-8fd1-31a2ce1e3604" alt="Dashboard MeetingRecap" width="48%" />
+</p>
+
 # MeetingRecap
 
 Aplikasi desktop Windows ringan untuk merekam rapat Zoom secara lokal dan menghasilkan ringkasan eksekutif, poin diskusi utama, *action items*, serta transkrip bertimestamp yang tersinkronisasi dua arah dengan pemutar video.
